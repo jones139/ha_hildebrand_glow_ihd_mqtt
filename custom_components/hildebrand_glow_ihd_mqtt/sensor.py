@@ -80,6 +80,14 @@ class GasPowerCalculator:
         # Cumulative energy difference in kWh
         cum_diff = current_cumulative - self._last_cumulative
 
+        # Only calculate power and update state if the cumulative value
+        # actually changed. If only the timestamp updated (cum_diff == 0),
+        # do not reset the stored values – this prevents showing zero power
+        # or incorrect peaks caused by low-frequency timestamp-only updates.
+        if cum_diff == 0:
+            # Cumulative value did not update; keep previous state for next real update
+            return None
+
         # Power = energy_diff / time_diff_hours
         power_kw = cum_diff / (time_diff / 3600.0)
 
