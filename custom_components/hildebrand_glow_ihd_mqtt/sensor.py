@@ -27,6 +27,69 @@ from homeassistant.core import callback
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.util import slugify
 
+
+class GasPowerCalculator:
+    """Calculate gas power from cumulative energy readings.
+
+    Tracks the previous cumulative value and timestamp to calculate
+    instantaneous power as (current_cumulative - previous_cumulative) / time_diff_hours.
+    """
+
+    def __init__(self) -> None:
+        """Initialize the calculator with no previous readings."""
+        self._last_cumulative: float | None = None
+        self._last_timestamp: datetime | None = None
+
+    def __call__(self, mqtt_data: dict) -> float | None:
+        """Calculate gas power from an MQTT message.
+
+        Returns power in kW, or None if calculation cannot be performed.
+        """
+        try:
+            current_cumulative = mqtt_data["gasmeter"]["energy"]["import"]["cumulative"]
+            # Gas meter timestamp is inside gasmeter object; fall back to top-level
+            timestamp_str = mqtt_data.get("timestamp") or mqtt_data.get(
+                "gasmeter", {}
+            ).get("timestamp")
+            if timestamp_str:
+                # Handle 'Z' suffix for UTC (Python fromisoformat compatibility)
+                if timestamp_str.endswith("Z"):
+                    timestamp_str = timestamp_str[:-1] + "+00:00"
+                current_timestamp = datetime.fromisoformat(timestamp_str)
+            else:
+                current_timestamp = None
+        except (KeyError, TypeError):
+            # Payload malformed; keep previous state and return None
+            return None
+
+        if self._last_cumulative is None:
+            # First reading – store and return 0 (no power calculated yet)
+            self._last_cumulative = current_cumulative
+            self._last_timestamp = current_timestamp
+            return 0.0
+
+        if current_timestamp is None or self._last_timestamp is None:
+            return None
+
+        # Time difference in seconds between messages
+        time_diff = (current_timestamp - self._last_timestamp).total_seconds()
+        if time_diff <= 0:
+            # Stale or duplicate timestamp; keep previous state
+            return None
+
+        # Cumulative energy difference in kWh
+        cum_diff = current_cumulative - self._last_cumulative
+
+        # Power = energy_diff / time_diff_hours
+        power_kw = cum_diff / (time_diff / 3600.0)
+
+        # Store current values for next update
+        self._last_cumulative = current_cumulative
+        self._last_timestamp = current_timestamp
+
+        # Round to 3 decimal places for sensible display
+        return round(power_kw, 3)
+
 from .const import (
     CONF_TIME_ZONE_ELECTRICITY,
     CONF_TIME_ZONE_GAS,
@@ -378,6 +441,26 @@ async def async_get_device_groups(
                 device_id, "gasmeter", GAS_SENSORS, time_zone_gas
             ),
         ]
+
+        # Add a gas power sensor that calculates power from cumulative energy change.
+        # A per-device GasPowerTracker is created to track cumulative and timestamp
+        # between MQTT messages.
+        gas_calculator = GasPowerCalculator()
+
+        # Find the gas update group and append the power sensor
+        gas_update_group = groups[2]  # the "gasmeter" group
+        power_sensor = HildebrandGlowMqttSensor(
+            device_id=device_id,
+            time_zone=time_zone_gas,
+            name="Smart Meter Gas: Power",
+            icon="mdi:flash",
+            device_class=SensorDeviceClass.POWER,
+            unit_of_measurement=UnitOfPower.KILO_WATT,
+            state_class=SensorStateClass.MEASUREMENT,
+            func=gas_calculator,
+        )
+        gas_update_group._sensors.append(power_sensor)
+
         async_add_entities(
             [
                 sensorEntity
